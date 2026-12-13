@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Сжатие фото и видео с минимальной потерей качества.
 # Использование: ./compress.sh файл1 [файл2 папка1 ...]
+# Фото → WebP, видео → AV1. Нужны: ffmpeg (с libsvtav1), cwebp, ImageMagick, file.
 
 set -uo pipefail
 
 OUT_DIR="/mnt/sdb1/.temp"
 
 # ---- Настройки качества ----
-JPEG_QUALITY=88 # 80-90 визуально почти без потерь
-WEBP_QUALITY=88
-VIDEO_CRF=23      # x265: 20 - почти без потерь, 23 - отлично, 26 - заметнее сжатие
-VIDEO_PRESET=slow # медленнее = меньше размер при том же качестве
+WEBP_QUALITY=82 # JPEG → WebP: выше = лучше и больше
+VIDEO_CRF=32    # SVT-AV1: 28 - лучше качество, 35 - меньше размер
+VIDEO_PRESET=6  # 0-13, меньше = медленнее и компактнее
 AUDIO_BITRATE=128k
 
 # ---- Проверка зависимостей ----
@@ -21,12 +21,14 @@ elif command -v convert >/dev/null 2>&1; then
 else
     IM=()
 fi
-command -v ffmpeg >/dev/null 2>&1 || {
-    echo "Нужен ffmpeg"
-    exit 1
-}
-command -v file >/dev/null 2>&1 || {
-    echo "Нужна утилита file"
+for dep in ffmpeg file cwebp; do
+    command -v "$dep" >/dev/null 2>&1 || {
+        echo "Нужна утилита $dep (cwebp - пакет webp или libwebp)"
+        exit 1
+    }
+done
+[[ $(ffmpeg -hide_banner -encoders 2>/dev/null) == *libsvtav1* ]] || {
+    echo "Нужен ffmpeg с libsvtav1"
     exit 1
 }
 
@@ -36,6 +38,15 @@ mkdir -p "$OUT_DIR" || {
 }
 
 size() { stat -c%s "$1"; }
+
+# свободное имя: a.webp, a_1.webp ... (a.jpg и a.png не должны затирать друг друга)
+free_name() {
+    local p="$1" n=1
+    while [[ -e "$p" ]]; do
+        p="${1%.*}_$((n++)).${1##*.}"
+    done
+    printf '%s' "$p"
+}
 
 finalize() {
     local src="$1" tmp="$2" dst="$3"
@@ -50,10 +61,10 @@ finalize() {
     if ((s_new >= s_old)); then
         echo "  ⚠ Результат не меньше оригинала - копирую оригинал"
         rm -f "$tmp"
-        cp -p -- "$src" "$OUT_DIR/$(basename -- "$src")"
+        cp -p -- "$src" "$(free_name "$OUT_DIR/$(basename -- "$src")")"
     else
         touch -r "$src" "$tmp"
-        mv -f -- "$tmp" "$dst"
+        mv -- "$tmp" "$(free_name "$dst")"
         printf "  ✓ %s MB → %s MB (-%d%%)\n" \
             "$(awk "BEGIN{printf \"%.2f\", $s_old/1048576}")" \
             "$(awk "BEGIN{printf \"%.2f\", $s_new/1048576}")" \
@@ -63,42 +74,33 @@ finalize() {
 
 compress_image() {
     local src="$1" mime="$2"
-    local base name ext dst tmp
+    local base name dst tmp
     base=$(basename -- "$src")
     name="${base%.*}"
-    ext="${base##*.}"
-
-    if ((${#IM[@]} == 0)); then
-        echo "  ✗ ImageMagick не установлен, фото пропущено"
-        return 1
-    fi
+    dst="$OUT_DIR/$name.webp"
+    tmp="$OUT_DIR/.tmp_$name.webp"
+    rm -f "$tmp"
 
     case "$mime" in
-    image/jpeg)
-        dst="$OUT_DIR/$base"
-        tmp="$OUT_DIR/.tmp_$base"
-        "${IM[@]}" "$src" -auto-orient -quality "$JPEG_QUALITY" \
-            -sampling-factor 4:2:0 -interlace Plane "$tmp"
-        ;;
     image/png)
-        dst="$OUT_DIR/$base"
-        tmp="$OUT_DIR/.tmp_$base"
-        if command -v oxipng >/dev/null 2>&1; then
-            oxipng -o 4 --strip safe --out "$tmp" "$src" >/dev/null 2>&1
-        else
-            "${IM[@]}" "$src" -define png:compression-level=9 \
-                -define png:compression-strategy=1 "$tmp"
+        cwebp -quiet -lossless -z 9 -exact -metadata all -o "$tmp" -- "$src" || rm -f "$tmp"
+        ;;
+    image/jpeg | image/heic | image/heif)
+        if ((${#IM[@]} == 0)); then
+            echo "  ✗ ImageMagick не установлен, фото пропущено"
+            return 1
         fi
+        # IM только поворачивает по EXIF; качеством управляет cwebp
+        # (часть сборок ImageMagick 6 молча игнорирует -quality для WebP)
+        "${IM[@]}" "$src" -auto-orient -quality 100 -sampling-factor 4:4:4 jpg:- |
+            cwebp -quiet -q "$WEBP_QUALITY" -m 6 -sharp_yuv -metadata all -o "$tmp" -- - ||
+            rm -f "$tmp"
         ;;
     image/webp)
-        dst="$OUT_DIR/$base"
-        tmp="$OUT_DIR/.tmp_$base"
-        "${IM[@]}" "$src" -quality "$WEBP_QUALITY" "$tmp"
-        ;;
-    image/heic | image/heif)
-        dst="$OUT_DIR/$name.jpg"
-        tmp="$OUT_DIR/.tmp_$name.jpg"
-        "${IM[@]}" "$src" -auto-orient -quality 88 -sampling-factor 4:2:0 "$tmp"
+        # повторное lossy-сжатие портит качество ради мелочи
+        cp -p -- "$src" "$(free_name "$OUT_DIR/$base")"
+        echo "  – Уже WebP, копирую как есть"
+        return 0
         ;;
     *)
         echo "  – Формат $mime не поддерживается, пропуск"
@@ -118,11 +120,11 @@ compress_video() {
 
     ffmpeg -nostdin -hide_banner -loglevel error -stats -y -i "$src" \
         -map 0:v:0 -map '0:a?' \
-        -c:v libx265 -crf "$VIDEO_CRF" -preset "$VIDEO_PRESET" \
-        -pix_fmt yuv420p -tag:v hvc1 \
+        -c:v libsvtav1 -crf "$VIDEO_CRF" -preset "$VIDEO_PRESET" \
+        -pix_fmt yuv420p \
         -c:a aac -b:a "$AUDIO_BITRATE" \
         -map_metadata 0 -movflags +faststart \
-        "$tmp"
+        "$tmp" || rm -f "$tmp" # обрезанный файл не должен сойти за результат
     finalize "$src" "$tmp" "$dst"
 }
 
