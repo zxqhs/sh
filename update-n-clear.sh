@@ -1,6 +1,10 @@
 #!/bin/bash
+
 #
-# sysmaint.sh — TUI-меню обслуживания системы (Arch)
+# >>> UPDATE-N-CLEAR.SH <<<
+#
+# Обновление и удаление
+# ненужных файлов системы.
 #
 
 set -uo pipefail
@@ -133,12 +137,14 @@ clean_path() {
 }
 
 # ── 3. Временные файлы и кэш программ ──────────────────
+
 task_temp_cache() {
     log_section "Временные файлы и кэш программ"
 
     local w64="$HOME/.wine64/drive_c"
     local w32="$HOME/.wine/drive_c"
     local osu="$HOME/.local/share/wineprefixes/osu-wineprefix/drive_c"
+    local steam="$HOME/.local/share/Steam"
 
     local -a targets=(
         "$HOME/.cache/*"
@@ -153,11 +159,19 @@ task_temp_cache() {
         "$osu/windows/Microsoft.NET/Framework64/v4.0.30319/SetupCache/*"
         "$HOME/.tlauncher/cache/*"
         "$HOME/.tlauncher/logs/*"
-        "$HOME/.var/app/org.vinegarhq.Sober/cache/*"
-        "$HOME/.cargo/registry/cache/*"
+        "$HOME/.var/app/*/cache/*"
+        "$HOME/.cargo/registry/*"
+        "$HOME/.cargo/git/*"
         "$HOME/.npm/_cacache/*"
         "$HOME/.npm/_logs/*"
+        "$HOME/.npm/_npx/*"
+        "$HOME/.bun/install/cache/*"
         "$HOME/.gradle/caches/*"
+        "$HOME/.gradle/wrapper/dists/*"
+        "$HOME/.gradle/daemon/*"
+        "$steam/steamapps/shadercache/*"
+        "$steam/appcache/httpcache/*"
+        "$steam/config/htmlcache/*"
         "$HOME/.opencode-mem/data/.cache/*"
         "$HOME/.local/share/TelegramDesktop/tdata/emoji/*"
         "$HOME/.local/share/TelegramDesktop/log"
@@ -167,16 +181,25 @@ task_temp_cache() {
         "$HOME/.local/share/AyuGramDesktop/tdata/emoji/*"
         "$HOME/.local/share/AyuGramDesktop/log"
         "$HOME/.local/share/Trash/files/*"
-        "$HOME/.config/discord/Cache/*"
-        "$HOME/.config/Prizrak-Box/Cache/*"
-        "$HOME/.config/obsidian/Cache/*"
         "$HOME/.local/share/vicinae/clipboard-data/*"
     )
+
+    local app dir
+    for app in discord obsidian Electron Prizrak-Box; do
+        for dir in Cache "Code Cache" GPUCache DawnGraphiteCache DawnWebGPUCache; do
+            targets+=("$HOME/.config/$app/$dir/*")
+        done
+    done
 
     local t
     for t in "${targets[@]}"; do
         clean_path "$t"
     done
+
+    # файлы модулей Go доступны только на чтение, поэтому не через clean_path
+    if command -v go &>/dev/null; then
+        go clean -modcache && ok "go clean -modcache" || fail "go clean -modcache"
+    fi
 }
 
 # ── 4. Кэш браузера Zen ────────────────────────────────
